@@ -651,14 +651,14 @@ async fn email_flow(db: &Identity) {
     age_recovery(db).await;
     let end = a.recovery(RecoveryFinish, ResetTarget::Password, &id);
     let mut proof = a.proof(db, ta, end, None).await;
-    let replacement = "second synthetic passphrase";
-    proof.password = replacement.into();
+    let replacement = URL_SAFE_NO_PAD.encode(random::<24>());
+    proof.password = replacement.clone();
     call(db, ta, Action::Finish(proof)).await.unwrap();
     assert_eq!(
         password(db, &b, &signup().password).await,
         Err(Fault::Credentials)
     );
-    let sa = session(password(db, &a, replacement).await);
+    let sa = session(password(db, &a, &replacement).await);
     let sb = session(provider.login(db, &b).await);
     age_devices(db).await;
     let req = a.recovery(RecoveryStart, ResetTarget::Passkeys, &[]);
@@ -672,6 +672,6 @@ async fn email_flow(db: &Identity) {
     let end = b.recovery(RecoveryFinish, ResetTarget::Passkeys, &id);
     b.run(db, &sb.token, end, None).await.unwrap();
     assert_eq!(provider.login(db, &a).await, Err(Fault::Credentials));
-    let fresh = session(password(db, &a, replacement).await);
+    let fresh = session(password(db, &a, &replacement).await);
     assert_eq!(security(db, &fresh.token, 0).await.passkey_count, 0);
 }
