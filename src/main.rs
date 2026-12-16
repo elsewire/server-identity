@@ -1,4 +1,4 @@
-//! Email challenges, password authentication, sessions and public profiles.
+//! Account credentials, device trust, recovery, sessions and public profiles.
 use axum::{Router, body::Bytes, extract::State, response::Response, routing::post};
 use elsewire_protocol::{
     self as api, AccountId, Empty, Profile, request::Op, response::Result as Outcome,
@@ -6,7 +6,8 @@ use elsewire_protocol::{
 use prost::Message as _;
 use rand::{Rng, RngCore, rngs::OsRng};
 use server_runtime::{
-    Authorize, Fault, Parties, Reply, database, protobuf, reply, serve_private, setting,
+    Authorize, Fault, Parties, Reply, database_with_migrations, protobuf, reply, serve_private,
+    setting,
 };
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::{
@@ -18,14 +19,31 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod auth;
 mod credentials;
 mod mail;
+mod passkeys;
+mod security;
+mod totp;
 mod validation;
+
+type Tx<'a> = Transaction<'a, Postgres>;
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
 
 static SIGNUP: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+fn record_signup(result: Reply) -> Reply {
+    (if result.is_ok() { &SIGNUP } else { &REJECTED }).fetch_add(1, Relaxed);
+    result
+}
+
 fn metrics() -> String {
     format!(
         "elsewire_signup_success_total {}\nelsewire_signup_failed_total {}\nelsewire_code_sent_total {}\nelsewire_code_failed_total {}\n",
@@ -43,11 +61,14 @@ struct Identity {
     mail: mail::Mailer,
     workers: Arc<Semaphore>,
     dummy: Arc<String>,
+    key: Arc<totp::Key>,
+    origin: String,
+    passkeys: Option<passkeys::Passkeys>,
 }
 
 fn constraint(e: sqlx::Error) -> Fault {
     match e.as_database_error().and_then(|db| db.constraint()) {
-        Some("accounts_email_key") => Fault::AccountExists,
+        Some("accounts_email_key" | "accounts_account_key_key") => Fault::AccountExists,
         Some("accounts_username_key") => Fault::UsernameTaken,
         _ => Fault::Unavailable,
     }
@@ -79,10 +100,10 @@ impl Identity {
         let hash = credentials::hash(&self.workers, code.clone()).await?;
         // Bound catch-up after an outage. Other replicas may be cleaning the same backlog.
         sqlx::query(
-            "DELETE FROM challenges WHERE email IN (
+            "WITH expired AS MATERIALIZED (
                 SELECT email FROM challenges WHERE issued_at < now() - interval '10 minutes'
                 ORDER BY issued_at LIMIT 64 FOR UPDATE SKIP LOCKED
-            )",
+            ) DELETE FROM challenges WHERE email IN (SELECT email FROM expired)",
         )
         .execute(&self.pool)
         .await?;
@@ -148,47 +169,43 @@ impl Identity {
             .bind(&email)
             .execute(&mut *tx)
             .await?;
-        self.session(tx, row).await
+        self.session(tx, row, None).await
     }
 
     async fn login(&self, input: api::Login) -> Reply {
         let email = validation::email(&input.email)?;
-        validation::password(&input.password)?;
-        let row = sqlx::query(
-            "SELECT id,username,display_name,bio,password_hash FROM accounts WHERE email=$1",
-        )
-        .bind(email)
-        .fetch_optional(&self.pool)
-        .await?;
-        // Verify a dummy PHC string on misses to avoid a fast account-existence oracle.
-        let encoded = match &row {
-            Some(account) => account.try_get("password_hash")?,
-            None => self.dummy.as_ref().clone(),
-        };
-        if !credentials::matches(&self.workers, input.password, encoded).await? {
+        self.clear_expired().await?;
+        let (account, revision) = self.password(&email, input.password).await?;
+        let mut tx = self.pool.begin().await?;
+        let row = auth::lock(&mut tx, account).await?;
+        if row.try_get::<i64, _>("revision")? != revision
+            || auth::has_totp(&mut tx, account).await?
+        {
             return Err(Fault::Credentials);
         }
-        let row = row.ok_or(Fault::Credentials)?;
-        self.session(self.pool.begin().await?, row).await
+        self.session(tx, row, None).await
     }
 
-    async fn session(&self, mut tx: Transaction<'_, Postgres>, row: PgRow) -> Reply {
-        let mut token = vec![0; 32];
-        OsRng.fill_bytes(&mut token);
+    async fn session(&self, mut tx: Tx<'_>, row: PgRow, device: Option<api::Device>) -> Reply {
+        let token = random::<32>().to_vec();
+        // Materialize the batch once. Rescanning a locking subquery after
+        // each deletion could advance the window and exceed the limit.
         sqlx::query(
-            "DELETE FROM sessions WHERE token_hash IN (
+            "WITH expired AS MATERIALIZED (
                 SELECT token_hash FROM sessions WHERE expires_at <= now()
                 ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
-            )",
+            ) DELETE FROM sessions WHERE token_hash IN (SELECT token_hash FROM expired)",
         )
         .execute(&mut *tx)
         .await?;
         let expires_at_ms = sqlx::query_scalar(
-            "INSERT INTO sessions(token_hash,account_id) VALUES($1,$2)
+            "INSERT INTO sessions(token_hash,account_id,device_id,revision)
+             SELECT $1,id,$3,revision FROM accounts WHERE id=$2
              RETURNING floor(extract(epoch FROM expires_at)*1000)::bigint",
         )
         .bind(credentials::token_hash(&token)?)
         .bind(row.try_get::<i64, _>("id")?)
+        .bind(device.as_ref().map(|d| d.id.as_slice()))
         .fetch_one(&mut *tx)
         .await?;
         let profile = Some(self.profile(&row)?);
@@ -197,6 +214,7 @@ impl Identity {
             token,
             profile,
             expires_at_ms,
+            device,
         }))
     }
 
@@ -258,19 +276,10 @@ impl Identity {
                 (if result.is_ok() { &SENT } else { &FAILED }).fetch_add(1, Relaxed);
                 result
             }
-            Op::Signup(input) => {
-                let result = self.signup(input).await;
-                (if result.is_ok() { &SIGNUP } else { &REJECTED }).fetch_add(1, Relaxed);
-                result
-            }
+            Op::Signup(input) => record_signup(self.signup(input).await),
             Op::Login(input) => self.login(input).await,
-            Op::Logout(_) => {
-                sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
-                    .bind(credentials::token_hash(&request.token)?)
-                    .execute(&self.pool)
-                    .await?;
-                Ok(Outcome::Ok(Empty {}))
-            }
+            Op::Auth(input) => self.auth(&request.token, input).await,
+            Op::Logout(_) => self.logout(&request.token).await,
             Op::Me(_) => Ok(Outcome::Profile(
                 self.profile(&self.actor(&request.token).await?)?,
             )),
@@ -286,7 +295,8 @@ impl Identity {
                 Ok(Outcome::Profile(self.profile(&row)?))
             }
             Op::UpdateProfile(input) => {
-                let actor = self.actor(&request.token).await?;
+                let mut tx = self.pool.begin().await?;
+                let actor = security::actor(&mut tx, &request.token).await?;
                 validation::profile(&input.display_name, &input.bio)?;
                 let row = sqlx::query(
                     "UPDATE accounts SET username=$1,display_name=$2,bio=$3 WHERE id=$4
@@ -295,10 +305,11 @@ impl Identity {
                 .bind(validation::username(&input.username)?)
                 .bind(input.display_name.trim())
                 .bind(input.bio)
-                .bind(actor.try_get::<i64, _>("id")?)
-                .fetch_one(&self.pool)
+                .bind(actor.account)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(constraint)?;
+                tx.commit().await?;
                 Ok(Outcome::Profile(self.profile(&row)?))
             }
             _ => Err(Fault::Invalid),
@@ -324,7 +335,10 @@ async fn authorize(State(identity): State<Identity>, body: Bytes) -> Response {
     }))
 }
 
-const SCHEMA: &str = include_str!("../migrations/0001_identity.sql");
+const SCHEMAS: &[&str] = &[
+    include_str!("../migrations/0001_identity.sql"),
+    include_str!("../migrations/0002_auth.sql"),
+];
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -333,7 +347,10 @@ async fn main() -> io::Result<()> {
         .await
         .map_err(|_| io::Error::other("Argon2 unavailable"))?;
     let identity = Identity {
-        pool: database("identity", SCHEMA).await?,
+        origin: validation::origin(&setting("EW_PUBLIC_ORIGIN")?)?,
+        key: Arc::new(totp::Key::configured()?),
+        passkeys: passkeys::Passkeys::configured()?,
+        pool: database_with_migrations("identity", SCHEMAS).await?,
         instance: setting("EW_INSTANCE")?,
         mail: mail::Mailer::configured()?,
         workers,

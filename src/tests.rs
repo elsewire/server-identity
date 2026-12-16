@@ -1,5 +1,7 @@
 use super::*;
 
+mod authentication;
+
 fn signup() -> api::Signup {
     api::Signup {
         email: "alice@elsewire.test".into(),
@@ -49,19 +51,70 @@ async fn bounded_hash_work_and_independent_salts() {
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn code_limits_session_revocation_and_profile_visibility() {
+async fn database_flows() {
     assert_eq!(
         std::env::var("EW_TEST_DATABASE").as_deref(),
         Ok("disposable")
     );
+    let legacy = database_with_migrations("identity", &SCHEMAS[..1])
+        .await
+        .unwrap();
+    let token = random::<32>();
+    let hash = credentials::token_hash(&token).unwrap();
+    sqlx::query("WITH account AS (INSERT INTO accounts(email,password_hash,username,display_name) VALUES('legacy@elsewire.test','unused','legacy','Legacy') RETURNING id)
+        INSERT INTO sessions(token_hash,account_id) SELECT $1,id FROM account")
+        .bind(hash).execute(&legacy).await.unwrap();
+    sqlx::query("INSERT INTO challenges(email,code_hash) VALUES ('old@elsewire.test','preserved')")
+        .execute(&legacy)
+        .await
+        .unwrap();
+    legacy.close().await;
+    let (a, b) = tokio::join!(
+        database_with_migrations("identity", SCHEMAS),
+        database_with_migrations("identity", SCHEMAS)
+    );
+    b.unwrap().close().await;
+    let workers = Arc::new(Semaphore::new(2));
+    let dummy = credentials::hash(&workers, "placeholder".into())
+        .await
+        .unwrap();
     let identity = Identity {
         instance: "test.invalid".into(),
-        pool: database("identity", SCHEMA).await.unwrap(),
+        pool: a.unwrap(),
+        origin: "https://test.invalid".into(),
+        key: Arc::new(totp::Key::parse(format!("{}\n", "cd".repeat(32)).as_bytes()).unwrap()),
+        passkeys: None,
         mail: mail::Mailer::new("127.0.0.1:0", "accounts@elsewire.test").unwrap(),
-        workers: Arc::new(Semaphore::new(2)),
-        dummy: Arc::new(String::new()),
+        workers,
+        dummy: Arc::new(dummy),
     };
-    seed(&identity).await;
+    assert_eq!(
+        identity
+            .actor(&token)
+            .await
+            .unwrap()
+            .get::<String, _>("username"),
+        "legacy"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT code_hash FROM challenges")
+            .fetch_one(&identity.pool)
+            .await
+            .unwrap(),
+        "preserved"
+    );
+    identity.logout(&token).await.unwrap();
+    assert!(
+        database_with_migrations("identity", &SCHEMAS[..1])
+            .await
+            .is_err()
+    );
+    registration(&identity).await;
+    authentication::run(&identity).await;
+}
+
+async fn registration(identity: &Identity) {
+    seed(identity).await;
     sqlx::query(
         "INSERT INTO challenges (email,code_hash,issued_at)
          SELECT 'expired' || n || '@elsewire.test','unused',now()-interval '1 hour'
@@ -169,6 +222,15 @@ async fn code_limits_session_revocation_and_profile_visibility() {
             .await,
         Err(Fault::Invalid)
     );
+    assert_eq!(
+        identity
+            .login(api::Login {
+                email: "missing@elsewire.test".into(),
+                password: signup().password
+            })
+            .await,
+        Err(Fault::Credentials)
+    );
     let login = api::Login {
         email: signup().email,
         password: signup().password,
@@ -182,6 +244,12 @@ async fn code_limits_session_revocation_and_profile_visibility() {
             .await,
         Err(Fault::Credentials)
     );
+    // Sparse statistics can select a nested-loop plan that rescans a
+    // locking LIMIT on each row unless its batch is materialized.
+    sqlx::query("ANALYZE sessions")
+        .execute(&identity.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO sessions (token_hash,account_id,expires_at)
          SELECT decode(lpad(to_hex(n),64,'0'),'hex'),$1,now()-interval '1 hour'
@@ -223,7 +291,7 @@ async fn code_limits_session_revocation_and_profile_visibility() {
         identity.actor(&other.token).await,
         Err(Fault::Unauthenticated)
     ));
-    seed(&identity).await;
+    seed(identity).await;
     let mut other = signup();
     other.username = "other".into();
     assert_eq!(identity.signup(other).await, Err(Fault::AccountExists));
