@@ -1,6 +1,6 @@
 # Elsewire Identity
 
-Identity handles email verification, signup, login, revocation and public profiles for a single Elsewire 0.2.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
+Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.3.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
 
 Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging#file-transfers) can check access against the stored message. File contents stay out of Identity.
 
@@ -14,7 +14,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The database test exercises failed code attempts, expiry, signup, profile updates and revocation. Run it against a fresh disposable PostgreSQL database on a local socket. The example uses the current PostgreSQL role and its default socket directory. Use a new database name on each run.
+The database test exercises migration, failed code attempts, expiry, signup, profile updates and revocation. Run it against a fresh disposable PostgreSQL database on a local socket. The example uses the current PostgreSQL role and its default socket directory. Use a new database name on each run.
 
 ```sh
 (
@@ -34,6 +34,9 @@ Use [Standalone](https://github.com/elsewire/standalone) for the integrated loca
 | Variable | Purpose |
 | --- | --- |
 | `EW_INSTANCE` | Stable instance name shared with Messaging |
+| `EW_PUBLIC_ORIGIN` | Exact canonical client origin without a trailing slash. Use HTTPS except on loopback |
+| `EW_TOTP_KEY_FILE` | Private file with 32 random bytes encoded as 64 lowercase hex characters followed by one newline |
+| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.3.0#passkeys) |
 | `DATABASE_URL_FILE` | File containing the URL of a dedicated database owned by Identity. Falls back to `DATABASE_URL` when unset |
 | `EW_CA_FILE` | PEM CA dedicated to Core client certificates |
 | `EW_CERT_FILE`, `EW_KEY_FILE` | Server certificate chain and private key in PEM format |
@@ -41,6 +44,16 @@ Use [Standalone](https://github.com/elsewire/standalone) for the integrated loca
 | `EW_BIND`, `EW_ADMIN_BIND` | Private mTLS and HTTP admin listeners, default `127.0.0.1:8080` and `127.0.0.1:9090` |
 
 The first start runs a transactional schema migration under a database lock. Use an isolated local database connection or verified TLS. Never share a database with Messaging. Keep the instance name stable across restarts. The SMTP hop is plaintext for a trusted local relay such as Mailpit. Protect the mailbox and use synthetic accounts for local testing.
+
+## Device trust and recovery
+
+Before migrating an existing instance, follow the [0.2.0 upgrade instructions](https://github.com/elsewire/standalone/tree/v0.3.0#upgrade-from-020). Share one TOTP encryption key across every replica and restore it with its database. Losing the key makes stored authenticator secrets unreadable.
+
+Existing sessions retain messaging access. A challenge-based sign-in binds a P-256 device key. The portable Ed25519 account key is separate. Once enrolled, TOTP is required for password, key and passkey sign-in. Adding a factor or revoking another device requires a bound session authenticated within five minutes.
+
+- Trust begins 72 hours after binding. Starting recovery requires more than 24 hours of session life remaining.
+- A different trusted device may cancel a pending request. Only the initiating session can complete it, after 24 hours and before session expiry or 48 hours from the request, whichever comes first.
+- Each reset replaces the account password or key, removes TOTP or clears all passkeys. Completion revokes every session and clears device trust. Security events use a cursor independent of message delivery.
 
 ## Registration controls
 

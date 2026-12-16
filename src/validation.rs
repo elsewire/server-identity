@@ -45,9 +45,46 @@ pub(super) fn password(value: &str) -> Result<(), Fault> {
     Ok(())
 }
 
+pub(super) fn origin(value: &str) -> std::io::Result<String> {
+    let invalid = || std::io::Error::other("Expected canonical EW_PUBLIC_ORIGIN");
+    let url = url::Url::parse(value).map_err(|_| invalid())?;
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if url.origin().ascii_serialization() != value
+        || url.port() == Some(0)
+        || !(url.scheme() == "https" || url.scheme() == "http" && local)
+    {
+        return Err(invalid());
+    }
+    Ok(value.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_public_origin() {
+        for good in [
+            "http://[::1]:8080",
+            "http://127.0.0.1",
+            "https://elsewire.test",
+        ] {
+            assert_eq!(origin(good).unwrap(), good);
+        }
+        for bad in [
+            "http://example.test",
+            "https://example.test/",
+            "https://name@example.test",
+            "https://example.test:0",
+            "https://EXAMPLE.test",
+        ] {
+            assert!(origin(bad).is_err());
+        }
+    }
+
     #[test]
     fn normalize_local_identifiers() {
         assert_eq!(email(" Alice@Example.test ").unwrap(), "alice@example.test");
