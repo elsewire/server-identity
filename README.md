@@ -1,8 +1,8 @@
 # Elsewire Identity
 
-**Awakening 0.1.0** · Early release for a single Elsewire instance.
+Identity handles email verification, signup, login, revocation and public profiles for a single Elsewire 0.2.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
 
-Identity owns email verification, signup, login, revocation and public profiles for one instance. Core calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Authorization returns IDs and usernames. Profile lookup requires an active session and an exact local username.
+Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging#file-transfers) can check access against the stored message. File contents stay out of Identity.
 
 ## Build and test
 
