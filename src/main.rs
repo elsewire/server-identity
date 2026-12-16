@@ -234,6 +234,9 @@ impl Identity {
                 if target.instance != self.instance {
                     return Err(Fault::NotFound);
                 }
+                if target.id == 0 {
+                    return Err(Fault::Invalid);
+                }
                 i64::try_from(target.id).map_err(|_| Fault::Invalid)
             })
             .transpose();

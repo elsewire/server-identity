@@ -216,12 +216,14 @@ async fn registration(identity: &Identity) {
     ] {
         assert_eq!(identity.authorize(unknown).await, Err(Fault::NotFound));
     }
-    assert_eq!(
-        identity
-            .authorize(recipient(u64::MAX, &identity.instance))
-            .await,
-        Err(Fault::Invalid)
-    );
+    for invalid_id in [0, u64::MAX] {
+        assert_eq!(
+            identity
+                .authorize(recipient(invalid_id, &identity.instance))
+                .await,
+            Err(Fault::Invalid)
+        );
+    }
     assert_eq!(
         identity
             .login(api::Login {
