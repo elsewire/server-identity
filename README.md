@@ -1,0 +1,64 @@
+# Elsewire Identity
+
+**Awakening 0.1.0** · Early release for a single Elsewire instance.
+
+Identity owns email verification, signup, login, revocation and public profiles for one instance. Core calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Authorization returns IDs and usernames. Profile lookup requires an active session and an exact local username.
+
+## Build and test
+
+Check out [server-core](https://github.com/elsewire/server-core) and [protocol](https://github.com/elsewire/protocol) alongside this repository at the same version. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The database test exercises failed code attempts, expiry, signup, profile updates and revocation. Run it against a fresh disposable PostgreSQL database on a local socket. The example uses the current PostgreSQL role and its default socket directory. Use a new database name on each run.
+
+```sh
+(
+  set -e
+  unset DATABASE_URL_FILE
+  db="identity_test_$$"
+  createdb "$db"
+  trap 'dropdb "$db"' EXIT
+  EW_TEST_DATABASE=disposable DATABASE_URL="postgres:///$db" cargo test --locked -- --ignored
+)
+```
+
+## Configure Identity
+
+Use [Standalone](https://github.com/elsewire/standalone) for the integrated local demo. To run separately, set the following variables and run `cargo run --locked`.
+
+| Variable | Purpose |
+| --- | --- |
+| `EW_INSTANCE` | Stable instance name shared with Messaging |
+| `DATABASE_URL_FILE` | File containing the URL of a dedicated database owned by Identity. Falls back to `DATABASE_URL` when unset |
+| `EW_CA_FILE` | PEM CA dedicated to Core client certificates |
+| `EW_CERT_FILE`, `EW_KEY_FILE` | Server certificate chain and private key in PEM format |
+| `EW_SMTP_ADDR`, `EW_MAIL_FROM` | Private SMTP relay host and port, and sender address |
+| `EW_BIND`, `EW_ADMIN_BIND` | Private mTLS and HTTP admin listeners, default `127.0.0.1:8080` and `127.0.0.1:9090` |
+
+The first start runs a transactional schema migration under a database lock. Use an isolated local database connection or verified TLS. Never share a database with Messaging. Keep the instance name stable across restarts. The SMTP hop is plaintext for a trusted local relay such as Mailpit. Protect the mailbox and use synthetic accounts for local testing.
+
+## Registration controls
+
+- Each six-digit code expires in ten minutes. Five incorrect six-digit guesses exhaust it. Issuance is limited to one code per address every 60 seconds. A new code invalidates its predecessor.
+- Passwords require 12–128 characters. Codes and passwords are stored as salted Argon2id hashes. At most four hash operations run concurrently per process.
+- Login and signup issue independent 32-byte random bearer tokens valid for 30 days. Only token digests are retained. Logout revokes the presented token.
+- Email addresses must be ASCII and are stored in lowercase. A username begins with an ASCII letter followed by letters, digits or underscores, 3–32 characters total. Lookup accepts an optional leading `@`. Display names allow 1–64 characters and bios up to 256.
+
+The private admin listener serves `GET /healthz` for database connectivity and `GET /metrics` for code and signup outcomes. When failures spike, compare SMTP relay health with Core throttling and database availability. Avoid request logging.
+
+Identity checks session expiry on every authorization and resolves the sender and optional recipient in one query. Code requests and session creation clear up to 64 expired challenges and sessions respectively, skipping rows locked by other transactions. A backlog can persist during quiet periods. Expired credentials remain invalid throughout cleanup.
+
+## Contributing
+
+Open a focused pull request with the checks you ran. Run the database test for changes to signup, authorization or session handling.
+
+For vulnerabilities, use **Security → Report a vulnerability** on GitHub if available. Otherwise, request a private contact from the maintainers without disclosing details publicly.
+
+## License
+
+Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
