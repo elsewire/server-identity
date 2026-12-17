@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "server-identity"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "server-runtime"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "axum-server",

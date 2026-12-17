@@ -1,26 +1,26 @@
 # Elsewire Identity
 
-Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.9.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username. One SQL query checks the session against the database clock and reads the public profile. An invalid session takes precedence over an invalid or unknown username.
+Identity handles credentials, device trust, recovery and public profiles for one Elsewire 1.0.0 instance. [Core](https://github.com/elsewire/server-core/tree/v1.0.0) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username. One SQL query checks the session against the database clock and reads the public profile. An invalid session takes precedence over an invalid or unknown username.
 
-Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging#file-transfers) can check access against the stored message. File contents stay out of Identity.
+Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging/tree/v1.0.0#file-transfers) can check access against the stored message. File contents stay out of Identity.
 
-For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Identity authorizes each send and poll with the existing session checks. Core derives the caller's mailbox. Identity resolves recipient accounts. Clients generate their own chat keys and verify public cards independently.
+For [Secret Chats](https://github.com/elsewire/protocol/tree/v0.7.0#secret-chats), Identity authorizes each send and poll with the existing session checks. Core derives the caller's mailbox. Identity resolves recipient accounts. Clients generate their own chat keys and verify public cards independently.
 
-For [voice calls](https://github.com/elsewire/server-core/tree/v0.9.0#voice-relay), Core checks the caller’s session through `POST /authorize` on every relay exchange, including periodic checks during direct calls. Identity receives no audio and does not resolve the destination mailbox. The clients verify the paired device and require mutual consent for direct UDP. A relayed call can generate about 50 session checks per second across both endpoints.
+For [voice calls](https://github.com/elsewire/server-core/tree/v1.0.0#voice-relay), Core checks the caller’s session through `POST /authorize` on every relay exchange, including periodic checks during direct calls. Identity receives no audio and does not resolve the destination mailbox. The clients verify the paired device and require mutual consent for direct UDP. A relayed call can generate about 50 session checks per second across both endpoints.
 
 Signing in again creates a new mailbox, even on the same device. Session expiry or revocation blocks future access through that token. Account recovery cannot restore old Secret Chats. A request authorized before revocation can still complete.
 
-For groups and channels, Identity verifies the session and resolves the local account targeted by a membership change. Messaging owns the roster and enforces [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels).
+For groups and channels, Identity verifies the session and resolves the local account targeted by a membership change. Messaging owns the roster and enforces [room permissions](https://github.com/elsewire/server-messaging/tree/v1.0.0#groups-and-channels).
 
 ## Bot accounts
 
-Core calls `POST /internal/bot` over mutual TLS for [bot management and authentication](https://github.com/elsewire/standalone/blob/v0.9.0/BOTS.md). Bots share the local username namespace. Public profiles show `[Bot]` before the name and the short description as the bio. Older ordinary accounts with a conflicting display name appear with a `[User]` prefix. Authorization uses the account record independently of the label.
+Core calls `POST /internal/bot` over mutual TLS for [bot management and authentication](https://github.com/elsewire/standalone/blob/v1.0.0/BOTS.md). Bots share the local username namespace. Public profiles show `[Bot]` before the name and the short description as the bio. Older ordinary accounts with a conflicting display name appear with a `[User]` prefix. Authorization uses the account record independently of the label.
 
 An ordinary account can own up to five bots. Each bot has a separate token digest and cannot sign in, enroll a device or own another bot. Creation and rotation reveal a new token once. Revocation keeps the bot, username and quota slot. Rotate to restore access. Signing out leaves bots active. Completing account recovery revokes all of the owner's bot tokens.
 
 ## Build and test
 
-Check out [server-core v0.9.0](https://github.com/elsewire/server-core/tree/v0.9.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+Check out [server-core v1.0.0](https://github.com/elsewire/server-core/tree/v1.0.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
 
 ```sh
 cargo build --locked
@@ -41,18 +41,18 @@ The database test exercises migration, failed code attempts, expiry, signup, pro
 )
 ```
 
-The [regression tests](src/tests.rs) check three timing boundaries. A lookup blocked until session expiry returns `unauthenticated`. A profile update waiting for the account lock observes a logout that committed first. A signup rolls back if the code expires between verification and consumption. The suite passed on PostgreSQL 18.7 with each of `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE` as the database default.
+The [regression tests](src/tests.rs) check four timing boundaries. A lookup blocked until session expiry returns `unauthenticated`. A logout that times out waiting for the account lock leaves the session active. A profile update waiting for the same lock observes a logout that committed first. A signup rolls back if the code expires between verification and consumption. The suite passed on PostgreSQL 18.7 with each of `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE` as the database default.
 
 ## Configure Identity
 
-Use [Standalone](https://github.com/elsewire/standalone) for the integrated local demo. To run separately, set the following variables and run `cargo run --locked`.
+Use [Standalone](https://github.com/elsewire/standalone/tree/v1.0.0) for the integrated local demo. To run separately, set the following variables and run `cargo run --locked`.
 
 | Variable | Purpose |
 | --- | --- |
 | `EW_INSTANCE` | Stable instance name shared with Messaging |
 | `EW_PUBLIC_ORIGIN` | Exact canonical client origin without a trailing slash. Use HTTPS except on loopback |
 | `EW_TOTP_KEY_FILE` | Private file with 32 random bytes encoded as 64 lowercase hex characters followed by one newline |
-| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.9.0#passkeys) |
+| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v1.0.0#passkeys) |
 | `DATABASE_URL_FILE` | File containing the URL of a dedicated database owned by Identity. Falls back to `DATABASE_URL` when unset |
 | `EW_CA_FILE` | PEM CA dedicated to Core client certificates |
 | `EW_CERT_FILE`, `EW_KEY_FILE` | Server certificate chain and private key in PEM format |
@@ -63,9 +63,11 @@ The first start runs a transactional schema migration under a database lock. Use
 
 Identity sets `READ COMMITTED` on each service connection before migration. Account transactions also request it explicitly so statements after a lock wait can see the previous writer's commit. Host, database and role defaults remain unchanged.
 
+PostgreSQL cancels each service statement after four seconds, including time spent waiting for locks. Shorter operator limits still apply. A statement timeout returns `unavailable`. If logout fails, retry it before assuming the session was revoked. Migrations use the operator's original statement timeout.
+
 ## Upgrades
 
-[Upgrading from 0.8.0 to 0.9.0](https://github.com/elsewire/standalone/tree/v0.9.0#upgrade-to-090) keeps Identity schema 3 and Messaging schema 5.
+[Upgrade all three services from 0.9.0 to 1.0.0](https://github.com/elsewire/standalone/tree/v1.0.0#upgrade-to-100) with Identity schema 3 and Messaging schema 5 unchanged. From 0.8.0, complete the [0.9.0 upgrade](https://github.com/elsewire/standalone/tree/v0.9.0#upgrade-to-090) first.
 
 The [schema 3 migration](migrations/0003_bots.sql) rewrites the accounts table and validates foreign keys so that sessions, devices and other credentials can reference only ordinary accounts. Schedule downtime, verify a consistent backup and [migrate the full 0.7.0 stack together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080).
 
@@ -94,7 +96,7 @@ Identity checks session expiry on every authorization and resolves the sender an
 
 Open a focused pull request with the checks you ran. Run the database test for changes to signup, authorization or session handling.
 
-For vulnerabilities, use **Security → Report a vulnerability** on GitHub if available. Otherwise, request a private contact from the maintainers without disclosing details publicly.
+[Report vulnerabilities privately](https://github.com/elsewire/.github/security/advisories/new). Keep sensitive details out of public issues.
 
 ## License
 
