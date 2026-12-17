@@ -1,10 +1,12 @@
 # Elsewire Identity
 
-Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.6.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
+Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.7.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
 
 Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging#file-transfers) can check access against the stored message. File contents stay out of Identity.
 
 For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Identity authorizes each send and poll with the existing session checks. Core derives the caller's mailbox. Identity resolves recipient accounts. Clients generate their own chat keys and verify public cards independently.
+
+For [voice calls](https://github.com/elsewire/server-core/tree/v0.7.0#voice-relay), Core checks the caller’s session through `POST /authorize` on every relay exchange, including periodic checks during direct calls. Identity receives no audio and does not resolve the destination mailbox. The clients verify the paired device and require mutual consent for direct UDP. A relayed call can generate about 50 session checks per second across both endpoints.
 
 Signing in again creates a new mailbox, even on the same device. Session expiry or revocation blocks future access through that token. Account recovery cannot restore old Secret Chats. A request authorized before revocation can still complete.
 
@@ -42,7 +44,7 @@ Use [Standalone](https://github.com/elsewire/standalone) for the integrated loca
 | `EW_INSTANCE` | Stable instance name shared with Messaging |
 | `EW_PUBLIC_ORIGIN` | Exact canonical client origin without a trailing slash. Use HTTPS except on loopback |
 | `EW_TOTP_KEY_FILE` | Private file with 32 random bytes encoded as 64 lowercase hex characters followed by one newline |
-| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.6.0#passkeys) |
+| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.7.0#passkeys) |
 | `DATABASE_URL_FILE` | File containing the URL of a dedicated database owned by Identity. Falls back to `DATABASE_URL` when unset |
 | `EW_CA_FILE` | PEM CA dedicated to Core client certificates |
 | `EW_CERT_FILE`, `EW_KEY_FILE` | Server certificate chain and private key in PEM format |
@@ -53,7 +55,7 @@ The first start runs a transactional schema migration under a database lock. Use
 
 ## Device trust and recovery
 
-Identity remains at schema 2 in 0.6.0. Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.6.0#upgrade-to-060) for the coordinated backup and Messaging migration. Share one TOTP encryption key across every replica and restore it with its database. Losing the key makes stored authenticator secrets unreadable.
+Identity remains at schema 2 in 0.7.0. Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.7.0#upgrade-to-070) for coordinated backups and the switch from 0.6.0. Share one TOTP encryption key across every replica and restore it with its database. Losing the key makes stored authenticator secrets unreadable.
 
 Existing sessions retain messaging access. A challenge-based sign-in binds a P-256 device key. The portable Ed25519 account key is separate. Once enrolled, TOTP is required for password, key and passkey sign-in. Adding a factor or revoking another device requires a bound session authenticated within five minutes.
 
