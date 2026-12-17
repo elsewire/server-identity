@@ -116,6 +116,8 @@ async fn database_flows() {
             .unwrap(),
         "preserved"
     );
+    lookup_expiry(&identity, &token).await;
+    concurrent_logout(&identity, &token).await;
     identity.logout(&token).await.unwrap();
     assert!(
         database_with_migrations("identity", &SCHEMAS[..1])
@@ -125,6 +127,102 @@ async fn database_flows() {
     registration(&identity).await;
     authentication::run(&identity).await;
     bot_accounts::run(&identity).await;
+}
+
+async fn wait_for_reader(tx: &mut Tx<'_>) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted
+         AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn concurrent_logout(identity: &Identity, token: &[u8]) {
+    let writer = Identity {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*identity.pool.connect_options()).clone())
+            .await
+            .unwrap(),
+        ..identity.clone()
+    };
+    sqlx::query("SET default_transaction_isolation='repeatable read'")
+        .execute(&writer.pool)
+        .await
+        .unwrap();
+    let mut tx = identity.pool.begin().await.unwrap();
+    let actor = security::actor(&mut tx, token).await.unwrap();
+    let logout = async {
+        wait_for_reader(&mut tx).await;
+        sqlx::query("DELETE FROM sessions WHERE token_hash=$1")
+            .bind(actor.hash)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let update = writer.dispatch(api::Request {
+        version: 1,
+        token: token.to_vec(),
+        op: Some(Op::UpdateProfile(api::UpdateProfile {
+            username: "legacy".into(),
+            display_name: "After logout".into(),
+            bio: String::new(),
+        })),
+    });
+    let race = async { tokio::join!(update, logout) };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), race)
+        .await
+        .unwrap();
+    assert_eq!(result, Err(Fault::Unauthenticated));
+    writer.pool.close().await;
+}
+
+async fn lookup_expiry(identity: &Identity, token: &[u8]) {
+    let lookup = |name: &str, session: &[u8]| {
+        identity.dispatch(api::Request {
+            version: 1,
+            token: session.to_vec(),
+            op: Some(Op::Lookup(api::Lookup {
+                username: name.into(),
+            })),
+        })
+    };
+    for (name, fault) in [("bad!", Fault::Invalid), ("missing", Fault::NotFound)] {
+        assert_eq!(lookup(name, token).await, Err(fault));
+        assert_eq!(lookup(name, &[0; 32]).await, Err(Fault::Unauthenticated));
+    }
+
+    // Expire the session only once the lookup is waiting on the table lock.
+    let mut tx = identity.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let expire = async {
+        wait_for_reader(&mut tx).await;
+        sqlx::query("UPDATE sessions SET expires_at=clock_timestamp() WHERE token_hash=$1")
+            .bind(credentials::token_hash(token).unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let pending = async { tokio::join!(lookup("legacy", token), expire) };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+        .await
+        .unwrap();
+    assert_eq!(result, Err(Fault::Unauthenticated));
+    sqlx::query("UPDATE sessions SET expires_at=now()+interval '1 hour' WHERE token_hash=$1")
+        .bind(credentials::token_hash(token).unwrap())
+        .execute(&identity.pool)
+        .await
+        .unwrap();
 }
 
 async fn registration(identity: &Identity) {
@@ -161,6 +259,22 @@ async fn registration(identity: &Identity) {
         .execute(&identity.pool)
         .await
         .unwrap();
+    // Simulate expiry during hashing or a wait on the account insert, without
+    // relying on machine speed. A failed signup must also roll back the account.
+    sqlx::query(
+        "CREATE RULE expire_signup AS ON INSERT TO accounts DO ALSO
+         UPDATE challenges SET issued_at=clock_timestamp()-interval '10 minutes'
+         WHERE email=NEW.email",
+    )
+    .execute(&identity.pool)
+    .await
+    .unwrap();
+    let late = identity.signup(signup()).await;
+    sqlx::query("DROP RULE expire_signup ON accounts")
+        .execute(&identity.pool)
+        .await
+        .unwrap();
+    assert!(matches!(late, Err(Fault::Code)));
     let Outcome::Session(session) = identity.signup(signup()).await.unwrap() else {
         panic!()
     };
