@@ -76,6 +76,14 @@ fn constraint(e: sqlx::Error) -> Fault {
 }
 
 impl Identity {
+    // Account locks serialize changes. Read session, factor and bot ownership
+    // state from a fresh snapshot after the previous writer releases the lock.
+    async fn account_tx(&self) -> Result<Tx<'static>, sqlx::Error> {
+        self.pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+    }
+
     fn participant(&self, row: &PgRow) -> Result<Profile, Fault> {
         Ok(Profile {
             account: Some(AccountId {
@@ -166,10 +174,18 @@ impl Identity {
         .fetch_one(&mut *tx)
         .await
         .map_err(constraint)?;
-        sqlx::query("DELETE FROM challenges WHERE email=$1")
-            .bind(&email)
-            .execute(&mut *tx)
-            .await?;
+        // The code may expire while hashing or waiting on a conflicting insert.
+        // Consume a live code or roll back the account with this transaction.
+        let consumed = sqlx::query(
+            "DELETE FROM challenges WHERE email=$1
+             AND issued_at > clock_timestamp()-interval '10 minutes'",
+        )
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() == 0 {
+            return Err(Fault::Code);
+        }
         self.session(tx, row, None).await
     }
 
@@ -177,7 +193,7 @@ impl Identity {
         let email = validation::email(&input.email)?;
         self.clear_expired().await?;
         let (account, revision) = self.password(&email, input.password).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let row = auth::lock(&mut tx, account).await?;
         if row.try_get::<i64, _>("revision")? != revision
             || auth::has_totp(&mut tx, account).await?
@@ -221,7 +237,7 @@ impl Identity {
 
     async fn actor(&self, token: &[u8]) -> Result<PgRow, Fault> {
         sqlx::query("SELECT a.id,a.username,a.display_name,a.bio FROM sessions s JOIN accounts a ON a.ordinary_id=s.account_id
-                WHERE token_hash=$1 AND expires_at>now()")
+                WHERE token_hash=$1 AND expires_at>clock_timestamp()")
             .bind(credentials::token_hash(token)?).fetch_optional(&self.pool).await?.ok_or(Fault::Unauthenticated)
     }
 
@@ -245,7 +261,7 @@ impl Identity {
             "SELECT a.id, a.username, p.username AS peer, p.bot_owner IS NOT NULL AS recipient_is_bot
              FROM sessions s JOIN accounts a ON a.ordinary_id=s.account_id
              LEFT JOIN accounts p ON p.id=$2
-             WHERE s.token_hash=$1 AND s.expires_at>now()",
+             WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp()",
         )
         .bind(credentials::token_hash(&input.token)?)
         .bind(recipient_id.unwrap_or_default())
@@ -290,15 +306,22 @@ impl Identity {
                 self.profile(&self.actor(&request.token).await?)?,
             )),
             Op::Lookup(input) => {
-                self.actor(&request.token).await?;
+                // Keep the session check and the public profile in one snapshot.
+                // A missing session takes precedence over all username errors.
+                let username = validation::username(&input.username);
                 let row = sqlx::query(
-                    "SELECT id,username,display_name,bio,bot_owner IS NOT NULL AS is_bot
-                     FROM accounts WHERE username=$1",
+                    "SELECT a.id,a.username,a.display_name,a.bio,a.bot_owner IS NOT NULL AS is_bot
+                     FROM sessions s LEFT JOIN accounts a ON a.username=$2
+                     WHERE s.token_hash=$1 AND s.expires_at>clock_timestamp()",
                 )
-                .bind(validation::username(&input.username)?)
+                .bind(credentials::token_hash(&request.token)?)
+                .bind(username.as_deref().ok())
                 .fetch_optional(&self.pool)
                 .await?
-                .ok_or(Fault::NotFound)?;
+                .ok_or(Fault::Unauthenticated)?;
+                username?;
+                row.try_get::<Option<i64>, _>("id")?
+                    .ok_or(Fault::NotFound)?;
                 let mut profile = self.profile(&row)?;
                 // Disambiguate pre-migration names without rewriting the account.
                 if !row.try_get::<bool, _>("is_bot")? && validation::reserved(&profile.display_name)
@@ -311,7 +334,7 @@ impl Identity {
                 Ok(Outcome::Profile(profile))
             }
             Op::UpdateProfile(input) => {
-                let mut tx = self.pool.begin().await?;
+                let mut tx = self.account_tx().await?;
                 let actor = security::actor(&mut tx, &request.token).await?;
                 validation::profile(&input.display_name, &input.bio)?;
                 let row = sqlx::query(
