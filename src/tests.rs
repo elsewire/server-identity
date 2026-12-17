@@ -117,6 +117,7 @@ async fn database_flows() {
         "preserved"
     );
     lookup_expiry(&identity, &token).await;
+    blocked_logout(&identity, &token).await;
     concurrent_logout(&identity, &token).await;
     identity.logout(&token).await.unwrap();
     assert!(
@@ -127,6 +128,18 @@ async fn database_flows() {
     registration(&identity).await;
     authentication::run(&identity).await;
     bot_accounts::run(&identity).await;
+}
+
+async fn blocked_logout(identity: &Identity, token: &[u8]) {
+    let mut tx = identity.pool.begin().await.unwrap();
+    security::actor(&mut tx, token).await.unwrap();
+    // Keep the account locked until PostgreSQL cancels the competing writer.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(6), identity.logout(token))
+        .await
+        .expect("logout still waiting for the account lock");
+    assert_eq!(result, Err(Fault::Unavailable));
+    tx.rollback().await.unwrap();
+    identity.actor(token).await.unwrap();
 }
 
 async fn wait_for_reader(tx: &mut Tx<'_>) {
