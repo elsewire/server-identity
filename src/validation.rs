@@ -26,8 +26,15 @@ pub(super) fn username(value: &str) -> Result<String, Fault> {
     Ok(name.to_ascii_lowercase())
 }
 
+pub(super) fn reserved(name: &str) -> bool {
+    name.trim_start()
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("[Bot]"))
+}
+
 pub(super) fn profile(name: &str, bio: &str) -> Result<(), Fault> {
     if name.trim().is_empty()
+        || reserved(name)
         || name.chars().count() > 64
         || name.chars().any(char::is_control)
         || bio.chars().count() > 256
@@ -104,6 +111,7 @@ mod tests {
         assert!(password(&"x".repeat(129)).is_err());
         assert!(profile(&"界".repeat(64), &"🙂".repeat(256)).is_ok());
         assert!(profile(" ", "").is_err());
+        assert!(profile("  [bOt] Fake", "").is_err());
         assert!(profile("ok", "a\0b").is_err());
     }
 }

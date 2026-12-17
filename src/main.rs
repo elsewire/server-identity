@@ -20,6 +20,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod auth;
+mod bots;
 mod credentials;
 mod mail;
 mod passkeys;
@@ -200,7 +201,7 @@ impl Identity {
         .await?;
         let expires_at_ms = sqlx::query_scalar(
             "INSERT INTO sessions(token_hash,account_id,device_id,revision)
-             SELECT $1,id,$3,revision FROM accounts WHERE id=$2
+             SELECT $1,id,$3,revision FROM accounts WHERE ordinary_id=$2
              RETURNING floor(extract(epoch FROM expires_at)*1000)::bigint",
         )
         .bind(credentials::token_hash(&token)?)
@@ -219,7 +220,7 @@ impl Identity {
     }
 
     async fn actor(&self, token: &[u8]) -> Result<PgRow, Fault> {
-        sqlx::query("SELECT a.id,a.username,a.display_name,a.bio FROM sessions s JOIN accounts a ON a.id=s.account_id
+        sqlx::query("SELECT a.id,a.username,a.display_name,a.bio FROM sessions s JOIN accounts a ON a.ordinary_id=s.account_id
                 WHERE token_hash=$1 AND expires_at>now()")
             .bind(credentials::token_hash(token)?).fetch_optional(&self.pool).await?.ok_or(Fault::Unauthenticated)
     }
@@ -241,8 +242,9 @@ impl Identity {
             })
             .transpose();
         let row = sqlx::query(
-            "SELECT a.id, a.username, (SELECT username FROM accounts WHERE id=$2) AS peer
-             FROM sessions s JOIN accounts a ON a.id=s.account_id
+            "SELECT a.id, a.username, p.username AS peer, p.bot_owner IS NOT NULL AS recipient_is_bot
+             FROM sessions s JOIN accounts a ON a.ordinary_id=s.account_id
+             LEFT JOIN accounts p ON p.id=$2
              WHERE s.token_hash=$1 AND s.expires_at>now()",
         )
         .bind(credentials::token_hash(&input.token)?)
@@ -264,6 +266,7 @@ impl Identity {
         Ok(Parties {
             actor: Some(self.participant(&row)?),
             recipient,
+            recipient_is_bot: row.try_get("recipient_is_bot")?,
             error: None,
         })
     }
@@ -289,20 +292,30 @@ impl Identity {
             Op::Lookup(input) => {
                 self.actor(&request.token).await?;
                 let row = sqlx::query(
-                    "SELECT id,username,display_name,bio FROM accounts WHERE username=$1",
+                    "SELECT id,username,display_name,bio,bot_owner IS NOT NULL AS is_bot
+                     FROM accounts WHERE username=$1",
                 )
                 .bind(validation::username(&input.username)?)
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(Fault::NotFound)?;
-                Ok(Outcome::Profile(self.profile(&row)?))
+                let mut profile = self.profile(&row)?;
+                // Disambiguate pre-migration names without rewriting the account.
+                if !row.try_get::<bool, _>("is_bot")? && validation::reserved(&profile.display_name)
+                {
+                    profile.display_name = format!("[User] {}", profile.display_name)
+                        .chars()
+                        .take(64)
+                        .collect();
+                }
+                Ok(Outcome::Profile(profile))
             }
             Op::UpdateProfile(input) => {
                 let mut tx = self.pool.begin().await?;
                 let actor = security::actor(&mut tx, &request.token).await?;
                 validation::profile(&input.display_name, &input.bio)?;
                 let row = sqlx::query(
-                    "UPDATE accounts SET username=$1,display_name=$2,bio=$3 WHERE id=$4
+                    "UPDATE accounts SET username=$1,display_name=$2,bio=$3 WHERE ordinary_id=$4
                                     RETURNING id,username,display_name,bio",
                 )
                 .bind(validation::username(&input.username)?)
@@ -341,6 +354,7 @@ async fn authorize(State(identity): State<Identity>, body: Bytes) -> Response {
 const SCHEMAS: &[&str] = &[
     include_str!("../migrations/0001_identity.sql"),
     include_str!("../migrations/0002_auth.sql"),
+    include_str!("../migrations/0003_bots.sql"),
 ];
 
 #[tokio::main]
@@ -362,6 +376,7 @@ async fn main() -> io::Result<()> {
     let app = Router::new()
         .route("/v1", post(endpoint))
         .route("/authorize", post(authorize))
+        .route(server_runtime::bot::PATH, post(bots::endpoint))
         .with_state(identity.clone());
     serve_private(app, identity.pool, metrics).await
 }

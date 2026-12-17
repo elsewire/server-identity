@@ -215,6 +215,7 @@ async fn key_flow(db: &Identity) {
     assert_eq!(sa.profile, sb.profile);
     assert_ne!(sa.device, sb.device);
     let (ta, tb) = (&sa.token, &sb.token);
+    let bot = bot_accounts::create(db, ta, "recovery_bot").await.unwrap();
     let state = security(db, tb, 0).await;
     assert!(state.key_account);
     assert_eq!(state.devices.len(), 2);
@@ -303,11 +304,16 @@ async fn key_flow(db: &Identity) {
         Err(Fault::Unavailable)
     );
     assert!(security(db, tb, 0).await.pending.is_some());
+    assert!(bot_accounts::verify(db, &bot.token, 0).await.is_ok());
     sqlx::query("ALTER TABLE security_events DROP CONSTRAINT reject_completion")
         .execute(&db.pool)
         .await
         .unwrap();
     a.run(db, ta, finish, Some(&new_key)).await.unwrap();
+    assert_eq!(
+        bot_accounts::verify(db, &bot.token, 0).await,
+        Err(Fault::Unauthenticated)
+    );
     assert_eq!(
         call(db, &[], Action::Finish(stale)).await,
         Err(Fault::Credentials)
