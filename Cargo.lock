@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "elsewire-protocol"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "server-identity"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "argon2 0.5.3",
  "axum",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "server-runtime"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "axum-server",
