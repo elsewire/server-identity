@@ -120,7 +120,7 @@ async fn rotate_revision(tx: &mut Tx<'_>, actor: &Actor) -> Result<(), Fault> {
 
 impl Identity {
     pub async fn logout(&self, token: &[u8]) -> Reply {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         match actor(&mut tx, token).await {
             Err(Fault::Unauthenticated) if token.len() == 32 => return Ok(Outcome::Ok(Empty {})),
             Err(e) => return Err(e),
@@ -194,7 +194,7 @@ impl Identity {
             } else {
                 None
             };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let actor = self.bound(&mut tx, token, &input).await?;
         auth::check_expiry(&mut tx, expires).await?;
         if actor.row.try_get::<i64, _>("revision")? > revision {
@@ -320,7 +320,7 @@ impl Identity {
     }
 
     pub async fn security(&self, token: &[u8], after: u64) -> Reply {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let actor = actor(&mut tx, token).await?;
         let account = actor.account;
         let mut state = SecurityState {

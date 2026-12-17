@@ -86,7 +86,7 @@ impl Identity {
     }
 
     async fn manage_bot(&self, session: &[u8], action: Action) -> Result<IdentityReply, Fault> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         // Serialize quota checks across replicas and recheck session expiry
         // after acquiring the same owner lock as logout and account recovery.
         let owner = security::actor(&mut tx, session).await?.account;

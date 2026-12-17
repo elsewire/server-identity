@@ -183,7 +183,7 @@ impl Identity {
         self.charge(b"device", &input.device_key, 60).await?;
         let mut options = String::new();
         let mut ceremony = vec![];
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let mut binding = None;
         if !primary(purpose) {
             let actor = self.bound(&mut tx, token, &input).await?;
@@ -312,7 +312,7 @@ impl Identity {
         if !primary(purpose) {
             if purpose == Purpose::TotpConfirm {
                 let owner: i64 = sqlx::query_scalar(
-                    "SELECT account_id FROM sessions WHERE token_hash=$1 AND expires_at>now()",
+                    "SELECT account_id FROM sessions WHERE token_hash=$1 AND expires_at>clock_timestamp()",
                 )
                 .bind(credentials::token_hash(token)?)
                 .fetch_optional(&self.pool)
@@ -370,7 +370,7 @@ impl Identity {
             }
             _ => return Err(Fault::Invalid),
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let owner = if let Some(account) = account {
             let owner = lock(&mut tx, account).await?;
             // The account might have changed while Argon2 ran, including
@@ -436,7 +436,7 @@ impl Identity {
             .fetch_optional(&self.pool).await?.ok_or(Fault::Credentials)?;
         let account: i64 = row.try_get("account_id")?;
         self.charge(b"otp", &account.to_be_bytes(), 8).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.account_tx().await?;
         let owner = lock(&mut tx, account).await?;
         if owner.try_get::<i64, _>("revision")? != row.try_get::<i64, _>("revision")? {
             return Err(Fault::Credentials);
