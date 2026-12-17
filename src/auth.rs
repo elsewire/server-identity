@@ -15,7 +15,7 @@ pub fn result(step: Step) -> Outcome {
 }
 
 pub async fn lock(tx: &mut Tx<'_>, account: i64) -> Result<PgRow, Fault> {
-    sqlx::query("SELECT id,username,display_name,bio,revision,user_handle,account_key FROM accounts WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id,username,display_name,bio,revision,user_handle,account_key FROM accounts WHERE ordinary_id=$1 FOR UPDATE")
         .bind(account).fetch_optional(&mut **tx).await?.ok_or(Fault::Credentials)
 }
 
@@ -385,6 +385,8 @@ impl Identity {
             }
             owner
         } else {
+            // The challenge may predate the reserved bot display prefix.
+            validation::profile(&input.display_name, "")?;
             sqlx::query("INSERT INTO accounts(account_key,username,display_name) VALUES($1,$2,$3) RETURNING id,username,display_name,bio,revision")
                 .bind(&input.account_key).bind(validation::username(&input.username)?).bind(input.display_name.trim())
                 .fetch_one(&mut *tx).await.map_err(constraint)?

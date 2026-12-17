@@ -459,6 +459,12 @@ async fn complete(
         return Err(Fault::Conflict);
     }
     rotate_revision(tx, actor).await?;
+    // A previous session may have issued bot credentials before recovery.
+    // The recovered owner can rotate them after signing in again.
+    sqlx::query("UPDATE accounts SET bot_token_hash=NULL WHERE bot_owner=$1")
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
     terminal(tx, account, "recovery_completed").await?;
     sqlx::query("DELETE FROM sessions WHERE account_id=$1")
         .bind(account)

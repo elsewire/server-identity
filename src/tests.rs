@@ -1,6 +1,7 @@
 use super::*;
 
 mod authentication;
+mod bot_accounts;
 
 fn signup() -> api::Signup {
     api::Signup {
@@ -69,6 +70,18 @@ async fn database_flows() {
         .await
         .unwrap();
     legacy.close().await;
+    let previous = database_with_migrations("identity", &SCHEMAS[..2])
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(account_key,username,display_name)
+         VALUES($1,'existing','[bOt] Before migration')",
+    )
+    .bind(random::<32>().as_slice())
+    .execute(&previous)
+    .await
+    .unwrap();
+    previous.close().await;
     let (a, b) = tokio::join!(
         database_with_migrations("identity", SCHEMAS),
         database_with_migrations("identity", SCHEMAS)
@@ -111,6 +124,7 @@ async fn database_flows() {
     );
     registration(&identity).await;
     authentication::run(&identity).await;
+    bot_accounts::run(&identity).await;
 }
 
 async fn registration(identity: &Identity) {

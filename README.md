@@ -1,20 +1,26 @@
 # Elsewire Identity
 
-Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.7.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
+Identity handles credentials, device trust, recovery and public profiles for one Elsewire 0.8.0 instance. [Core](https://github.com/elsewire/server-core) calls the private `POST /v1` and `POST /authorize` endpoints over mutual TLS. Profile lookup requires an active session and an exact local username.
 
 Each login creates an independent session. For every upload chunk, Identity checks the session and resolves both participants. On download it identifies the caller so [Messaging](https://github.com/elsewire/server-messaging#file-transfers) can check access against the stored message. File contents stay out of Identity.
 
 For [Secret Chats](https://github.com/elsewire/protocol#secret-chats), Identity authorizes each send and poll with the existing session checks. Core derives the caller's mailbox. Identity resolves recipient accounts. Clients generate their own chat keys and verify public cards independently.
 
-For [voice calls](https://github.com/elsewire/server-core/tree/v0.7.0#voice-relay), Core checks the caller’s session through `POST /authorize` on every relay exchange, including periodic checks during direct calls. Identity receives no audio and does not resolve the destination mailbox. The clients verify the paired device and require mutual consent for direct UDP. A relayed call can generate about 50 session checks per second across both endpoints.
+For [voice calls](https://github.com/elsewire/server-core/tree/v0.8.0#voice-relay), Core checks the caller’s session through `POST /authorize` on every relay exchange, including periodic checks during direct calls. Identity receives no audio and does not resolve the destination mailbox. The clients verify the paired device and require mutual consent for direct UDP. A relayed call can generate about 50 session checks per second across both endpoints.
 
 Signing in again creates a new mailbox, even on the same device. Session expiry or revocation blocks future access through that token. Account recovery cannot restore old Secret Chats. A request authorized before revocation can still complete.
 
 For groups and channels, Identity verifies the session and resolves the local account targeted by a membership change. Messaging owns the roster and enforces [room permissions](https://github.com/elsewire/server-messaging#groups-and-channels).
 
+## Bot accounts
+
+Core calls `POST /internal/bot` over mutual TLS for [bot management and authentication](https://github.com/elsewire/standalone/blob/v0.8.0/BOTS.md). Bots share the local username namespace. Public profiles show `[Bot]` before the name and the short description as the bio. Older ordinary accounts with a conflicting display name appear with a `[User]` prefix. Authorization uses the account record independently of the label.
+
+An ordinary account can own up to five bots. Each bot has a separate token digest and cannot sign in, enroll a device or own another bot. Creation and rotation reveal a new token once. Revocation keeps the bot, username and quota slot. Rotate to restore access. Signing out leaves bots active. Completing account recovery revokes all of the owner's bot tokens.
+
 ## Build and test
 
-Check out [server-core](https://github.com/elsewire/server-core) and [protocol](https://github.com/elsewire/protocol) alongside this repository at the same version. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+Check out [server-core v0.8.0](https://github.com/elsewire/server-core/tree/v0.8.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
 
 ```sh
 cargo build --locked
@@ -22,7 +28,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The database test exercises migration, failed code attempts, expiry, signup, profile updates and revocation. Run it against a fresh disposable PostgreSQL database on a local socket. The example uses the current PostgreSQL role and its default socket directory. Use a new database name on each run.
+The database test exercises migration, failed code attempts, expiry, signup, profile updates, bot ownership, credential isolation and revocation. Run it against a fresh disposable PostgreSQL database on a local socket. The example uses the current PostgreSQL role and its default socket directory. Use a new database name on each run.
 
 ```sh
 (
@@ -44,7 +50,7 @@ Use [Standalone](https://github.com/elsewire/standalone) for the integrated loca
 | `EW_INSTANCE` | Stable instance name shared with Messaging |
 | `EW_PUBLIC_ORIGIN` | Exact canonical client origin without a trailing slash. Use HTTPS except on loopback |
 | `EW_TOTP_KEY_FILE` | Private file with 32 random bytes encoded as 64 lowercase hex characters followed by one newline |
-| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.7.0#passkeys) |
+| `EW_PASSKEY_RP_ID`, `EW_ANDROID_ORIGIN` | Leave both empty to disable passkeys or [configure both for HTTPS](https://github.com/elsewire/standalone/tree/v0.8.0#passkeys) |
 | `DATABASE_URL_FILE` | File containing the URL of a dedicated database owned by Identity. Falls back to `DATABASE_URL` when unset |
 | `EW_CA_FILE` | PEM CA dedicated to Core client certificates |
 | `EW_CERT_FILE`, `EW_KEY_FILE` | Server certificate chain and private key in PEM format |
@@ -55,7 +61,7 @@ The first start runs a transactional schema migration under a database lock. Use
 
 ## Device trust and recovery
 
-Identity remains at schema 2 in 0.7.0. Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.7.0#upgrade-to-070) for coordinated backups and the switch from 0.6.0. Share one TOTP encryption key across every replica and restore it with its database. Losing the key makes stored authenticator secrets unreadable.
+The [schema 3 migration](migrations/0003_bots.sql) rewrites the accounts table and validates foreign keys so that sessions, devices and other credentials can reference only ordinary accounts. Schedule downtime, verify a consistent backup and [migrate the full 0.7.0 stack together](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080). Share one TOTP encryption key across every replica and restore it with its database. Losing the key makes stored authenticator secrets unreadable.
 
 Existing sessions retain messaging access. A challenge-based sign-in binds a P-256 device key. The portable Ed25519 account key is separate. Once enrolled, TOTP is required for password, key and passkey sign-in. Adding a factor or revoking another device requires a bound session authenticated within five minutes.
 
@@ -82,4 +88,4 @@ For vulnerabilities, use **Security → Report a vulnerability** on GitHub if av
 
 ## License
 
-Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
+Elsewire is a project by **Zero HQ**. Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
